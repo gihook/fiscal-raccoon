@@ -1,0 +1,892 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>QR Reader</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Syne:wght@400;700;800&display=swap" rel="stylesheet">
+
+<!-- Engine 1+2: native BarcodeDetector (Android/macOS) OR ZXing-WASM polyfill (everywhere else) -->
+<script src="https://fastly.jsdelivr.net/npm/barcode-detector@3/dist/iife/index.min.js"></script>
+<!-- Engine 3: jsQR fallback for when WASM hasn't loaded yet or network is slow -->
+<script src="https://unpkg.com/jsqr@1.4.0/dist/jsQR.js"
+        onerror="this.remove(); var s=document.createElement('script'); s.src='https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js'; document.head.appendChild(s);"></script>
+
+<style>
+  :root {
+    --bg: #0a0a0a; --surface: #141414; --border: #2a2a2a;
+    --accent: #00ff88; --accent2: #00ccff;
+    --text: #f0f0f0; --muted: #666; --danger: #ff4466;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: 'Syne', sans-serif; min-height: 100dvh;
+    display: flex; flex-direction: column; align-items: center; overflow-x: hidden;
+  }
+  body::before {
+    content: ''; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+    background:
+      radial-gradient(ellipse 60% 40% at 20% 10%, rgba(0,255,136,0.06) 0%, transparent 60%),
+      radial-gradient(ellipse 50% 50% at 80% 90%, rgba(0,204,255,0.05) 0%, transparent 60%);
+  }
+  .wrap {
+    position: relative; z-index: 1; width: 100%; max-width: 480px;
+    padding: 20px 16px 48px; display: flex; flex-direction: column; gap: 20px;
+  }
+  header { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; }
+  .eyebrow {
+    font-family: 'Space Mono', monospace; font-size: 10px;
+    letter-spacing: 0.2em; text-transform: uppercase; color: var(--accent); opacity: 0.8;
+  }
+  h1 { font-size: 28px; font-weight: 800; letter-spacing: -0.03em; line-height: 1; }
+  h1 span { color: var(--accent); }
+
+  /* Engine badge */
+  .engine-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: 'Space Mono', monospace; font-size: 10px;
+    color: var(--muted); background: var(--surface);
+    border: 1px solid var(--border); border-radius: 20px;
+    padding: 4px 10px; align-self: flex-start;
+  }
+  .engine-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .engine-badge.native  { border-color: var(--accent); color: var(--accent); }
+  .engine-badge.native  .engine-dot { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+  .engine-badge.wasm    { border-color: var(--accent2); color: var(--accent2); }
+  .engine-badge.wasm    .engine-dot { background: var(--accent2); box-shadow: 0 0 6px var(--accent2); }
+  .engine-badge.jsqr    { border-color: #ff9500; color: #ff9500; }
+  .engine-badge.jsqr    .engine-dot { background: #ff9500; }
+  .engine-badge.loading { animation: pulse-badge 1.2s ease-in-out infinite; }
+  @keyframes pulse-badge { 0%,100%{opacity:1} 50%{opacity:0.4} }
+
+  .tabs {
+    display: flex; gap: 8px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 12px; padding: 4px;
+  }
+  .tab {
+    flex: 1; padding: 10px; background: transparent; border: none;
+    color: var(--muted); font-family: 'Syne', sans-serif;
+    font-size: 13px; font-weight: 700; border-radius: 9px; cursor: pointer; transition: all 0.2s;
+  }
+  .tab.active { background: var(--accent); color: #000; }
+  .panel { display: none; flex-direction: column; gap: 16px; }
+  .panel.active { display: flex; }
+
+  /* Camera box */
+  .cam-box {
+    position: relative; border-radius: 16px; overflow: hidden;
+    background: #111; aspect-ratio: 1; border: 1px solid var(--border);
+  }
+  #video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .scan-overlay {
+    position: absolute; inset: 0; display: flex;
+    align-items: center; justify-content: center; pointer-events: none;
+  }
+  .scan-frame { width: 70%; aspect-ratio: 1; position: relative; }
+  .scan-frame::before, .scan-frame::after, .corner-bl, .corner-tr {
+    content: ''; position: absolute; width: 24px; height: 24px;
+    border-color: var(--accent); border-style: solid;
+  }
+  .scan-frame::before { top:0;left:0;border-width:2px 0 0 2px;border-radius:4px 0 0 0; }
+  .scan-frame::after  { bottom:0;right:0;border-width:0 2px 2px 0;border-radius:0 0 4px 0; }
+  .corner-bl { bottom:0;left:0;border-width:0 0 2px 2px;border-radius:0 0 0 4px; }
+  .corner-tr { top:0;right:0;border-width:2px 2px 0 0;border-radius:0 4px 0 0; }
+  .scan-line {
+    position: absolute; left: 8px; right: 8px; height: 1.5px;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent);
+    top: 0; animation: sweep 2.2s ease-in-out infinite; box-shadow: 0 0 8px var(--accent);
+  }
+  @keyframes sweep { 0%{top:5%;opacity:0} 10%{opacity:1} 90%{opacity:1} 100%{top:95%;opacity:0} }
+
+  .cam-status {
+    position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%);
+    font-family: 'Space Mono', monospace; font-size: 10px; letter-spacing: 0.1em;
+    text-transform: uppercase; color: var(--accent); background: rgba(0,0,0,0.75);
+    padding: 5px 12px; border-radius: 20px; white-space: nowrap;
+    backdrop-filter: blur(4px); border: 1px solid rgba(0,255,136,0.2); z-index: 5;
+  }
+  .cam-box.detected .scan-frame::before,
+  .cam-box.detected .scan-frame::after,
+  .cam-box.detected .corner-bl,
+  .cam-box.detected .corner-tr { border-color: var(--accent2); animation: pulse-corner 0.4s ease; }
+  @keyframes pulse-corner { 0%,100%{opacity:1} 50%{opacity:0.2} }
+
+  /* Result overlay inside cam-box */
+  .cam-result-overlay {
+    position: absolute; bottom:0; left:0; right:0;
+    background: linear-gradient(0deg, rgba(0,0,0,0.97), rgba(0,0,0,0.88));
+    backdrop-filter: blur(10px); border-top: 1px solid rgba(0,255,136,0.3);
+    padding: 14px; display: flex; flex-direction: column; gap: 10px; z-index: 10;
+    transform: translateY(100%); transition: transform 0.35s cubic-bezier(0.34,1.2,0.64,1);
+  }
+  .cam-result-overlay.show { transform: translateY(0); }
+  .overlay-top { display: flex; align-items: center; justify-content: space-between; }
+  .overlay-label {
+    font-family: 'Space Mono', monospace; font-size: 10px;
+    letter-spacing: 0.15em; text-transform: uppercase; color: var(--accent);
+  }
+  .type-badge {
+    font-family: 'Space Mono', monospace; font-size: 10px; color: var(--muted);
+    background: var(--border); padding: 3px 8px; border-radius: 6px;
+    text-transform: uppercase; letter-spacing: 0.1em;
+  }
+  .overlay-content {
+    font-size: 13px; line-height: 1.5; word-break: break-all; color: #fff;
+    max-height: 80px; overflow-y: auto; padding: 8px 10px;
+    background: rgba(255,255,255,0.05); border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .overlay-content a { color: var(--accent2); text-decoration: none; }
+  .overlay-actions { display: flex; gap: 6px; }
+  .overlay-actions .btn { flex: 1; padding: 9px 6px; font-size: 12px; }
+  .overlay-actions .btn-dismiss { flex: 0 0 38px; }
+
+  /* Buttons */
+  .btn {
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 13px 20px; border-radius: 12px; border: none;
+    font-family: 'Syne', sans-serif; font-size: 14px; font-weight: 700;
+    cursor: pointer; transition: all 0.18s; letter-spacing: 0.02em;
+  }
+  .btn-primary { background: var(--accent); color: #000; }
+  .btn-primary:hover { background: #00ffaa; transform: translateY(-1px); }
+  .btn-secondary { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
+  .btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
+  .btn:disabled { opacity: 0.35; cursor: not-allowed; transform: none !important; }
+
+  /* Upload */
+  .upload-area {
+    border: 1.5px dashed var(--border); border-radius: 16px; padding: 40px 20px;
+    text-align: center; cursor: pointer; transition: all 0.2s; background: var(--surface);
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  .upload-area:hover, .upload-area.drag-over { border-color: var(--accent); background: rgba(0,255,136,0.04); }
+  .upload-icon {
+    width: 48px; height: 48px; border-radius: 12px; background: rgba(0,255,136,0.1);
+    display: flex; align-items: center; justify-content: center; font-size: 22px;
+  }
+  .upload-area h3 { font-size: 16px; font-weight: 700; }
+  .upload-area p  { font-size: 12px; color: var(--muted); font-family: 'Space Mono', monospace; }
+  #fileInput { display: none; }
+  .img-preview { border-radius: 12px; overflow: hidden; border: 1px solid var(--border); display: none; }
+  .img-preview img { width: 100%; display: block; max-height: 280px; object-fit: contain; background: #000; }
+
+  /* Progress */
+  .processing-bar { display: none; flex-direction: column; gap: 6px; }
+  .processing-bar.show { display: flex; }
+  .processing-label { font-family: 'Space Mono', monospace; font-size: 11px; color: var(--muted); }
+  .bar-track { height: 3px; background: var(--border); border-radius: 2px; overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 2px; width: 0%; transition: width 0.2s; }
+
+  /* Result card */
+  .result-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 16px; padding: 16px;
+    display: none; flex-direction: column; gap: 12px; animation: slide-up 0.3s ease;
+  }
+  @keyframes slide-up { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
+  .result-card.show { display: flex; }
+  .result-header { display: flex; align-items: center; justify-content: space-between; }
+  .result-label {
+    font-family: 'Space Mono', monospace; font-size: 10px;
+    letter-spacing: 0.15em; text-transform: uppercase; color: var(--accent);
+  }
+  .result-content {
+    font-size: 15px; line-height: 1.5; word-break: break-all;
+    padding: 12px; background: rgba(0,0,0,0.4); border-radius: 10px; border: 1px solid var(--border);
+  }
+  .result-content a { color: var(--accent2); text-decoration: none; }
+  .result-actions { display: flex; gap: 8px; }
+  .result-actions .btn { flex: 1; padding: 10px; font-size: 13px; }
+
+  .error-msg {
+    background: rgba(255,68,102,0.1); border: 1px solid rgba(255,68,102,0.3);
+    border-radius: 10px; padding: 12px 14px; font-size: 13px; color: var(--danger);
+    font-family: 'Space Mono', monospace; line-height: 1.6; white-space: pre-line; display: none;
+  }
+  .error-msg.show { display: block; }
+
+  /* History */
+  .history-wrap { display: flex; flex-direction: column; gap: 8px; }
+  .history-label {
+    font-family: 'Space Mono', monospace; font-size: 10px;
+    letter-spacing: 0.15em; text-transform: uppercase; color: var(--muted); padding: 0 2px;
+  }
+  .history-item {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 10px 12px; font-size: 12px; color: var(--muted);
+    display: flex; align-items: center; gap: 10px; cursor: pointer; transition: all 0.15s; overflow: hidden;
+  }
+  .history-item:hover { border-color: var(--accent); color: var(--text); }
+  .history-dot { width:6px;height:6px;border-radius:50%;background:var(--accent);flex-shrink:0; }
+  .history-text { flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:'Space Mono',monospace; }
+
+  .canvas-hidden { display: none; }
+  .toast {
+    position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(80px);
+    background: var(--accent); color: #000; font-family: 'Space Mono', monospace;
+    font-size: 12px; font-weight: 700; padding: 10px 22px; border-radius: 24px;
+    letter-spacing: 0.05em; transition: transform 0.3s cubic-bezier(0.34,1.56,0.64,1);
+    z-index: 999; pointer-events: none;
+  }
+  .toast.show { transform: translateX(-50%) translateY(0); }
+  @media (max-width: 360px) { h1 { font-size: 22px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="eyebrow">Utility Tool</div>
+    <h1>QR <span>Reader</span></h1>
+  </header>
+
+  <div class="engine-badge loading" id="engineBadge">
+    <div class="engine-dot"></div>
+    <span id="engineLabel">Loading engine…</span>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" onclick="switchTab('camera')">📷 Camera</button>
+    <button class="tab" onclick="switchTab('upload')">🖼 Upload</button>
+  </div>
+
+  <!-- Camera panel -->
+  <div id="panel-camera" class="panel active">
+    <div class="cam-box" id="camBox">
+      <video id="video" playsinline autoplay muted></video>
+      <div class="scan-overlay">
+        <div class="scan-frame">
+          <div class="corner-bl"></div><div class="corner-tr"></div>
+          <div class="scan-line"></div>
+        </div>
+      </div>
+      <div class="cam-status" id="camStatus">Tap Start to scan</div>
+      <div class="cam-result-overlay" id="camResultOverlay">
+        <div class="overlay-top">
+          <span class="overlay-label">✓ QR Decoded</span>
+          <span class="type-badge" id="camTypeBadge">text</span>
+        </div>
+        <div class="overlay-content" id="camResultContent"></div>
+        <div class="overlay-actions">
+          <button class="btn btn-secondary" onclick="copyText('camResultContent')">Copy</button>
+          <button class="btn btn-primary" id="camOpenBtn" style="display:none" onclick="openUrl('camResultContent')">Open URL</button>
+          <button class="btn btn-secondary btn-dismiss" onclick="dismissOverlay()" title="Dismiss">✕</button>
+        </div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn btn-primary" id="btnStart" onclick="startCamera()" style="flex:1">▶ Start Camera</button>
+      <button class="btn btn-secondary" id="btnStop" onclick="stopCamera()" style="flex:1" disabled>■ Stop</button>
+    </div>
+    <div class="error-msg" id="camError"></div>
+    <canvas id="camCanvas" class="canvas-hidden"></canvas>
+  </div>
+
+  <!-- Upload panel -->
+  <div id="panel-upload" class="panel">
+    <div class="upload-area" id="dropZone" onclick="document.getElementById('fileInput').click()">
+      <div class="upload-icon">📁</div>
+      <h3>Drop image or tap to browse</h3>
+      <p>PNG · JPG · WEBP · GIF · BMP</p>
+    </div>
+    <input type="file" id="fileInput" accept="image/*" onchange="handleFile(this.files[0])">
+    <div class="img-preview" id="imgPreview"><img id="previewImg" alt="Preview"></div>
+
+    <div class="processing-bar" id="processingBar">
+      <div class="processing-label" id="processingLabel">Scanning…</div>
+      <div class="bar-track"><div class="bar-fill" id="barFill"></div></div>
+    </div>
+
+    <div class="error-msg" id="uploadError"></div>
+    <div class="result-card" id="uploadResult">
+      <div class="result-header">
+        <span class="result-label">✓ Decoded</span>
+        <span class="type-badge" id="uploadTypeBadge">text</span>
+      </div>
+      <div class="result-content" id="uploadResultContent"></div>
+      <div class="result-actions">
+        <button class="btn btn-secondary" onclick="copyText('uploadResultContent')">Copy</button>
+        <button class="btn btn-primary" id="uploadOpenBtn" style="display:none" onclick="openUrl('uploadResultContent')">Open URL</button>
+      </div>
+    </div>
+    <canvas id="uploadCanvas" class="canvas-hidden"></canvas>
+  </div>
+
+  <div class="history-wrap" id="historyWrap" style="display:none;">
+    <div class="history-label">Recent scans</div>
+    <div id="historyList"></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+'use strict';
+
+// ── Engine detection & badge ───────────────────────────────────────────────
+// Priority:
+//   1. Native BarcodeDetector  (Android Brave/Chrome/Chromium, macOS Chrome)
+//   2. ZXing-WASM polyfill     (Windows, Linux, Firefox — loaded via index.min.js above)
+//   3. jsQR + adaptive thresh  (last resort, already loaded above)
+
+var detector = null;      // BarcodeDetector instance (native OR polyfill)
+var engineType = 'loading'; // 'native' | 'wasm' | 'jsqr'
+
+async function initEngine() {
+  setBadge('loading', 'Loading engine…');
+
+  // The barcode-detector IIFE script registers:
+  //   window.BarcodeDetector           — native if available, polyfill otherwise
+  //   window.BarcodeDetectionAPI.BarcodeDetector — always the ZXing-WASM version
+  // So we use window.BarcodeDetectionAPI.BarcodeDetector to detect WASM vs native.
+
+  var NativeAPI  = ('BarcodeDetector' in window && window.BarcodeDetectionAPI
+                      ? null : window.BarcodeDetector) || null;
+  var PolyfillAPI = (window.BarcodeDetectionAPI && window.BarcodeDetectionAPI.BarcodeDetector) || null;
+
+  // Check if native is truly available (not just the polyfill registering itself)
+  var hasNative = false;
+  if ('BarcodeDetector' in window) {
+    try {
+      var supported = await window.BarcodeDetector.getSupportedFormats();
+      hasNative = supported && supported.indexOf('qr_code') !== -1;
+    } catch(e) { hasNative = false; }
+  }
+
+  if (hasNative && !PolyfillAPI) {
+    // Pure native — no polyfill script loaded or native took over
+    detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+    engineType = 'native';
+    setBadge('native', 'Native · OS engine');
+    return;
+  }
+
+  if (PolyfillAPI) {
+    // We have the polyfill. If native also exists, prefer native for camera
+    // but label correctly.
+    if (hasNative) {
+      detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      engineType = 'native';
+      setBadge('native', 'Native · OS engine');
+    } else {
+      // Use ZXing-WASM polyfill
+      try {
+        detector = new PolyfillAPI({ formats: ['qr_code'] });
+        engineType = 'wasm';
+        setBadge('wasm', 'ZXing-WASM engine');
+      } catch(e) {
+        detector = null;
+      }
+    }
+    return;
+  }
+
+  // Neither — fall through to jsQR only
+  if (typeof jsQR === 'function') {
+    engineType = 'jsqr';
+    setBadge('jsqr', 'jsQR engine (basic)');
+  } else {
+    setBadge('loading', 'Engine failed to load');
+  }
+}
+
+function setBadge(type, label) {
+  var badge = document.getElementById('engineBadge');
+  var lbl   = document.getElementById('engineLabel');
+  badge.className = 'engine-badge ' + type;
+  lbl.textContent = label;
+}
+
+// Start engine init immediately
+initEngine();
+
+// ── State ──────────────────────────────────────────────────────────────────
+var videoStream  = null;
+var scanInterval = null;
+var scanHistory  = [];
+var lastCamResult = '';  // debounce: don't re-show same result repeatedly
+
+// ── Tabs ───────────────────────────────────────────────────────────────────
+function switchTab(tab) {
+  document.querySelectorAll('.tab').forEach(function(t, i) {
+    t.classList.toggle('active', i === (tab === 'camera' ? 0 : 1));
+  });
+  document.getElementById('panel-camera').classList.toggle('active', tab === 'camera');
+  document.getElementById('panel-upload').classList.toggle('active', tab === 'upload');
+  if (tab !== 'camera') stopCamera();
+}
+
+// ── Camera ─────────────────────────────────────────────────────────────────
+async function startCamera() {
+  hideError('camError');
+  if (!window.isSecureContext) {
+    showError('camError',
+      '🔒 Camera requires HTTPS or localhost.\n' +
+      'Run:  python -m http.server 8080\n' +
+      'then open http://localhost:8080/qr-reader.html\n\n' +
+      'Or use the Upload tab instead.');
+    return;
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showError('camError', '📵 Camera API unavailable. Try Chrome/Brave on Android or over HTTPS.');
+    return;
+  }
+
+  var stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1920 } }
+    });
+  } catch(e) {
+    if (e.name === 'OverconstrainedError') {
+      try { stream = await navigator.mediaDevices.getUserMedia({ video: true }); }
+      catch(e2) { showError('camError', '⚠️ ' + e2.message); return; }
+    } else {
+      var msgs = {
+        NotAllowedError:  'Permission denied. Allow camera in browser settings.',
+        NotFoundError:    'No camera found on this device.',
+        NotReadableError: 'Camera is in use by another app.'
+      };
+      showError('camError', '⚠️ ' + (msgs[e.name] || e.message));
+      return;
+    }
+  }
+
+  videoStream = stream;
+  var video = document.getElementById('video');
+  video.srcObject = videoStream;
+  await video.play();
+  document.getElementById('btnStart').disabled = true;
+  document.getElementById('btnStop').disabled  = false;
+  setStatus('Scanning…');
+  lastCamResult = '';
+
+  // Use requestAnimationFrame for native BarcodeDetector (async, no blocking)
+  // Use setInterval for jsQR (sync, needs throttling)
+  if (detector) {
+    scheduleCamScan();
+  } else {
+    scanInterval = setInterval(camScanJsQR, 300);
+  }
+}
+
+function stopCamera() {
+  if (scanInterval) { clearInterval(scanInterval); scanInterval = null; }
+  if (videoStream)  { videoStream.getTracks().forEach(function(t){ t.stop(); }); videoStream = null; }
+  document.getElementById('video').srcObject = null;
+  document.getElementById('btnStart').disabled = false;
+  document.getElementById('btnStop').disabled  = true;
+  setStatus('Tap Start to scan');
+  dismissOverlay();
+}
+
+// Camera scan via BarcodeDetector (native or WASM) — async, non-blocking
+var camScanning = false;
+function scheduleCamScan() {
+  if (!videoStream) return;
+  if (!camScanning) {
+    camScanning = true;
+    var video = document.getElementById('video');
+    if (video.readyState >= 2) {
+      detector.detect(video)
+        .then(function(results) {
+          camScanning = false;
+          if (results && results.length > 0) {
+            var val = results[0].rawValue;
+            if (val && val !== lastCamResult) {
+              lastCamResult = val;
+              onCamResult(val);
+            } else {
+              setStatus('Scanning…');
+            }
+          } else {
+            setStatus('Scanning…');
+          }
+          if (videoStream) setTimeout(scheduleCamScan, 200);
+        })
+        .catch(function() {
+          camScanning = false;
+          if (videoStream) setTimeout(scheduleCamScan, 300);
+        });
+    } else {
+      camScanning = false;
+      setTimeout(scheduleCamScan, 200);
+    }
+  }
+}
+
+// Camera scan via jsQR (sync fallback)
+function camScanJsQR() {
+  var video = document.getElementById('video');
+  if (!video.videoWidth) return;
+  var canvas = document.getElementById('camCanvas');
+  canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  var ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(video, 0, 0);
+  var result = jsQRWithAdaptive(canvas);
+  if (result && result !== lastCamResult) {
+    lastCamResult = result;
+    onCamResult(result);
+  } else {
+    setStatus('Scanning…');
+  }
+}
+
+function onCamResult(val) {
+  var box = document.getElementById('camBox');
+  box.classList.add('detected');
+  setTimeout(function(){ box.classList.remove('detected'); }, 400);
+  setStatus('✓ Found!');
+  showCamResult(val);
+  // Reset debounce after 3s so same code can be re-scanned
+  setTimeout(function(){ lastCamResult = ''; }, 3000);
+}
+
+function setStatus(msg) { document.getElementById('camStatus').textContent = msg; }
+
+function showCamResult(data) {
+  var info = classify(data);
+  document.getElementById('camTypeBadge').textContent = info.label;
+  var content = document.getElementById('camResultContent');
+  if (info.isUrl) {
+    content.innerHTML = '<a href="' + esc(data) + '" target="_blank" rel="noopener">' + esc(data) + '</a>';
+    document.getElementById('camOpenBtn').style.display = 'block';
+  } else {
+    content.textContent = data;
+    document.getElementById('camOpenBtn').style.display = 'none';
+  }
+  document.getElementById('camResultOverlay').classList.add('show');
+  addHistory(data);
+}
+
+function dismissOverlay() {
+  document.getElementById('camResultOverlay').classList.remove('show');
+  lastCamResult = '';
+}
+
+// ── Upload ─────────────────────────────────────────────────────────────────
+var dz = document.getElementById('dropZone');
+dz.addEventListener('dragover',  function(e){ e.preventDefault(); dz.classList.add('drag-over'); });
+dz.addEventListener('dragleave', function(){  dz.classList.remove('drag-over'); });
+dz.addEventListener('drop', function(e){
+  e.preventDefault(); dz.classList.remove('drag-over');
+  var f = e.dataTransfer.files[0]; if (f) handleFile(f);
+});
+
+function handleFile(file) {
+  if (!file || !file.type.startsWith('image/')) {
+    showError('uploadError', 'Please select a valid image file.'); return;
+  }
+  hideError('uploadError');
+  document.getElementById('uploadResult').classList.remove('show');
+
+  var reader = new FileReader();
+  reader.onload = function(e) {
+    var img = document.getElementById('previewImg');
+    img.src = e.target.result;
+    document.getElementById('imgPreview').style.display = 'block';
+    img.onload = function() { decodeImageAsync(img); };
+  };
+  reader.readAsDataURL(file);
+}
+
+async function decodeImageAsync(img) {
+  var bar   = document.getElementById('processingBar');
+  var label = document.getElementById('processingLabel');
+  var fill  = document.getElementById('barFill');
+  bar.classList.add('show');
+  hideError('uploadError');
+
+  function progress(pct, msg) {
+    fill.style.width = pct + '%';
+    label.textContent = msg;
+  }
+
+  // ── Tier 1: BarcodeDetector (native or WASM) ──────────────────────────
+  if (detector) {
+    progress(15, engineType === 'native' ? 'Native OS decoder…' : 'ZXing-WASM decoder…');
+    try {
+      var results = await detector.detect(img);
+      if (results && results.length > 0 && results[0].rawValue) {
+        bar.classList.remove('show');
+        showUploadResult(results[0].rawValue);
+        return;
+      }
+    } catch(e) { /* continue */ }
+
+    // Tier 1b: try on preprocessed canvas versions (adaptive threshold)
+    // This helps BarcodeDetector on tricky images too
+    progress(35, 'Enhanced preprocessing…');
+    var preprocessed = buildPreprocessedCanvases(img);
+    for (var pi = 0; pi < preprocessed.length; pi++) {
+      var step = preprocessed[pi];
+      progress(35 + Math.round((pi / preprocessed.length) * 35), step.label + '…');
+      await yieldToUI();
+      try {
+        var r2 = await detector.detect(step.canvas);
+        if (r2 && r2.length > 0 && r2[0].rawValue) {
+          bar.classList.remove('show');
+          showUploadResult(r2[0].rawValue);
+          return;
+        }
+      } catch(e2) { /* continue */ }
+    }
+  }
+
+  // ── Tier 2: jsQR + adaptive threshold pipeline ─────────────────────────
+  if (typeof jsQR === 'function') {
+    progress(70, 'jsQR adaptive pipeline…');
+    var steps = buildJsQRSteps(img);
+    for (var si = 0; si < steps.length; si++) {
+      var s = steps[si];
+      progress(70 + Math.round((si / steps.length) * 28), s.label + '…');
+      await yieldToUI();
+      var res = s.run();
+      if (res) {
+        bar.classList.remove('show');
+        showUploadResult(res);
+        return;
+      }
+    }
+  }
+
+  // ── All failed ─────────────────────────────────────────────────────────
+  bar.classList.remove('show');
+  showError('uploadError',
+    'No QR code found.\n' +
+    'Tips: ensure all 3 corner squares are visible,\n' +
+    'use better lighting, or take a closer/sharper photo.');
+}
+
+// Build preprocessed canvas variants for BarcodeDetector to try
+function buildPreprocessedCanvases(img) {
+  var W = img.naturalWidth, H = img.naturalHeight;
+  var variants = [];
+
+  // Adaptive threshold at key block sizes (the receipt QR sweet spot)
+  [41, 51, 61].forEach(function(block) {
+    variants.push({
+      label: 'Adaptive threshold (block ' + block + ')',
+      canvas: (function() {
+        var c = makeCanvas(img, W, H);
+        applyAdaptiveThreshold(c, block, 8);
+        return c;
+      })()
+    });
+  });
+
+  // Rotations with adaptive threshold (upside-down receipts)
+  [rotate180].forEach(function(rotFn, i) {
+    variants.push({
+      label: 'Rotated 180° + adaptive',
+      canvas: (function() {
+        var c = makeCanvas(img, W, H);
+        rotFn(c);
+        applyAdaptiveThreshold(c, 51, 8);
+        return c;
+      })()
+    });
+  });
+
+  return variants;
+}
+
+// jsQR pipeline (fallback)
+function buildJsQRSteps(img) {
+  var W = img.naturalWidth, H = img.naturalHeight;
+  var steps = [];
+
+  steps.push({ label: 'Standard', run: function() {
+    var c = makeCanvas(img, W, H);
+    return jsQRDecode(c, 'dontInvert') || jsQRDecode(c, 'invertFirst');
+  }});
+
+  [21, 31, 41, 51, 61].forEach(function(block) {
+    steps.push({ label: 'Adaptive block=' + block, run: function(b) { return function() {
+      var c = makeCanvas(img, W, H);
+      applyAdaptiveThreshold(c, b, 8);
+      return jsQRDecode(c,'dontInvert') || (invertCanvas(c), jsQRDecode(c,'dontInvert'));
+    }; }(block) });
+  });
+
+  steps.push({ label: 'Rotated 180° + adaptive', run: function() {
+    var c = makeCanvas(img, W, H);
+    rotate180(c);
+    applyAdaptiveThreshold(c, 51, 8);
+    return jsQRDecode(c,'dontInvert') || (invertCanvas(c), jsQRDecode(c,'dontInvert'));
+  }});
+
+  if (W < 1000) {
+    steps.push({ label: 'Upscale + adaptive', run: function() {
+      var sc = Math.min(4, 1200 / Math.max(W, H));
+      var c  = makeCanvas(img, Math.round(W*sc), Math.round(H*sc));
+      applyAdaptiveThreshold(c, 51, 8);
+      return jsQRDecode(c,'dontInvert') || (invertCanvas(c), jsQRDecode(c,'dontInvert'));
+    }});
+  }
+
+  return steps;
+}
+
+// ── Image processing primitives ────────────────────────────────────────────
+function makeCanvas(img, w, h) {
+  var c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  var ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, w, h);
+  return c;
+}
+
+function jsQRDecode(canvas, inv) {
+  var ctx = canvas.getContext('2d', { willReadFrequently: true });
+  var id  = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  var r   = jsQR(id.data, id.width, id.height, { inversionAttempts: inv || 'dontInvert' });
+  return r ? r.data : null;
+}
+
+function jsQRWithAdaptive(canvas) {
+  // Fast path
+  var r = jsQRDecode(canvas, 'dontInvert');
+  if (r) return r;
+  // Adaptive path (copy canvas to avoid modifying camera canvas)
+  var c2 = document.createElement('canvas');
+  c2.width = canvas.width; c2.height = canvas.height;
+  c2.getContext('2d', { willReadFrequently: true }).drawImage(canvas, 0, 0);
+  applyAdaptiveThreshold(c2, 51, 8);
+  return jsQRDecode(c2, 'dontInvert') || (invertCanvas(c2), jsQRDecode(c2, 'dontInvert'));
+}
+
+// Adaptive (local mean) threshold using integral image — fast O(n)
+function applyAdaptiveThreshold(canvas, blockSize, C) {
+  C = C || 8;
+  var ctx  = canvas.getContext('2d', { willReadFrequently: true });
+  var id   = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  var d    = id.data;
+  var W    = canvas.width, H = canvas.height;
+  var half = blockSize >> 1;
+
+  // Grayscale
+  var gray = new Uint8Array(W * H);
+  for (var i = 0; i < d.length; i += 4)
+    gray[i >> 2] = (d[i] * 77 + d[i+1] * 150 + d[i+2] * 29) >> 8;
+
+  // Integral image
+  var ii = new Int32Array((W+1) * (H+1));
+  for (var y = 0; y < H; y++)
+    for (var x = 0; x < W; x++)
+      ii[(y+1)*(W+1)+(x+1)] = gray[y*W+x] + ii[y*(W+1)+(x+1)] + ii[(y+1)*(W+1)+x] - ii[y*(W+1)+x];
+
+  // Threshold
+  for (var y = 0; y < H; y++) {
+    var y1 = y < half ? 0 : y - half, y2 = y + half >= H ? H-1 : y + half;
+    for (var x = 0; x < W; x++) {
+      var x1 = x < half ? 0 : x - half, x2 = x + half >= W ? W-1 : x + half;
+      var count = (x2-x1+1) * (y2-y1+1);
+      var sum = ii[(y2+1)*(W+1)+(x2+1)] - ii[y1*(W+1)+(x2+1)] - ii[(y2+1)*(W+1)+x1] + ii[y1*(W+1)+x1];
+      var v = gray[y*W+x] * count < (sum - C * count) ? 0 : 255;
+      var p = (y*W+x) << 2;
+      d[p] = d[p+1] = d[p+2] = v;
+    }
+  }
+  ctx.putImageData(id, 0, 0);
+}
+
+function invertCanvas(canvas) {
+  var ctx = canvas.getContext('2d', { willReadFrequently: true });
+  var id  = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  var d   = id.data;
+  for (var i = 0; i < d.length; i += 4) { d[i]=255-d[i]; d[i+1]=255-d[i+1]; d[i+2]=255-d[i+2]; }
+  ctx.putImageData(id, 0, 0);
+  return canvas;
+}
+
+function rotate180(canvas) {
+  var ctx = canvas.getContext('2d', { willReadFrequently: true });
+  var id  = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  var d   = id.data, n = d.length;
+  var tmp = new Uint8ClampedArray(n);
+  for (var i = 0; i < n; i += 4) {
+    var j = n - 4 - i;
+    tmp[i]=d[j]; tmp[i+1]=d[j+1]; tmp[i+2]=d[j+2]; tmp[i+3]=d[j+3];
+  }
+  var out = ctx.createImageData(canvas.width, canvas.height);
+  out.data.set(tmp);
+  ctx.putImageData(out, 0, 0);
+}
+
+function yieldToUI() { return new Promise(function(r){ setTimeout(r, 0); }); }
+
+// ── Result display ─────────────────────────────────────────────────────────
+function showUploadResult(data) {
+  var info = classify(data);
+  document.getElementById('uploadTypeBadge').textContent = info.label;
+  var content = document.getElementById('uploadResultContent');
+  if (info.isUrl) {
+    content.innerHTML = '<a href="' + esc(data) + '" target="_blank" rel="noopener">' + esc(data) + '</a>';
+    document.getElementById('uploadOpenBtn').style.display = 'block';
+  } else {
+    content.textContent = data;
+    document.getElementById('uploadOpenBtn').style.display = 'none';
+  }
+  document.getElementById('uploadResult').classList.add('show');
+  addHistory(data);
+}
+
+// ── Shared helpers ─────────────────────────────────────────────────────────
+function classify(data) {
+  var d = data.trim();
+  if (/^https?:\/\//i.test(d))                                    return { label:'URL',   isUrl:true  };
+  if (/^mailto:/i.test(d)||/^[\w.+-]+@[\w-]+\.\w+$/.test(d))     return { label:'Email', isUrl:false };
+  if (/^tel:/i.test(d))                                           return { label:'Phone', isUrl:false };
+  if (/^WIFI:/i.test(d))                                          return { label:'WiFi',  isUrl:false };
+  return { label:'Text', isUrl:false };
+}
+
+function copyText(id) {
+  var txt = document.getElementById(id).textContent.trim();
+  if (navigator.clipboard) navigator.clipboard.writeText(txt).then(function(){ toast('Copied!'); }).catch(function(){ fbCopy(txt); });
+  else fbCopy(txt);
+}
+function fbCopy(txt) {
+  var ta = document.createElement('textarea');
+  ta.value = txt; ta.style.cssText = 'position:fixed;opacity:0';
+  document.body.appendChild(ta); ta.select(); document.execCommand('copy');
+  document.body.removeChild(ta); toast('Copied!');
+}
+function openUrl(id) {
+  var el = document.getElementById(id);
+  var url = (el.querySelector('a') && el.querySelector('a').href) || el.textContent.trim();
+  window.open(url, '_blank', 'noopener');
+}
+function showError(id, msg) { var el=document.getElementById(id); el.textContent=msg; el.classList.add('show'); }
+function hideError(id) { document.getElementById(id).classList.remove('show'); }
+function addHistory(data) {
+  if (scanHistory.indexOf(data) !== -1) return;
+  scanHistory.unshift(data); if (scanHistory.length > 6) scanHistory.pop();
+  renderHistory();
+}
+function renderHistory() {
+  var wrap = document.getElementById('historyWrap');
+  var list = document.getElementById('historyList');
+  wrap.style.display = scanHistory.length ? 'flex' : 'none';
+  list.innerHTML = scanHistory.map(function(d) {
+    return '<div class="history-item" onclick="copyRaw('+JSON.stringify(d)+')">'+
+           '<div class="history-dot"></div><div class="history-text">'+esc(d)+'</div></div>';
+  }).join('');
+}
+function copyRaw(text) {
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(function(){ toast('Copied!'); });
+}
+function toast(msg) {
+  var el = document.getElementById('toast');
+  el.textContent = msg; el.classList.add('show');
+  setTimeout(function(){ el.classList.remove('show'); }, 1800);
+}
+function esc(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+</script>
+</body>
+</html>
